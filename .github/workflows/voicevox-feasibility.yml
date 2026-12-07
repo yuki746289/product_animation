@@ -1,0 +1,63 @@
+name: VOICEVOX feasibility (non-product test)
+on:
+  push:
+    branches: [develop]
+    paths: ['.github/workflows/voicevox-feasibility.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  speech-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Start pinned VOICEVOX engine
+        run: |
+          set -euo pipefail
+          docker run -d --name voicevox -p 127.0.0.1:50021:50021 ghcr.io/voicevox/voicevox_engine:cpu-0.26.2@sha256:4d3d3572fb177bc0b64d0cab518f0d9625af63c7e5c84648261b9fae6915d78c
+          for i in $(seq 1 120); do
+            if curl -fsS http://127.0.0.1:50021/version; then exit 0; fi
+            sleep 3
+          done
+          docker logs voicevox
+          exit 1
+      - name: Generate and measure seven Japanese lines
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v ffmpeg || { sudo apt-get update && sudo apt-get install -y ffmpeg; }
+          mkdir -p speech-test
+          curl -fsS http://127.0.0.1:50021/speakers > speech-test/speakers.json
+          curl -fsS http://127.0.0.1:50021/version > speech-test/version.json
+          boss=$(jq -er '.[] | select(.name=="玄野武宏") | .styles[] | select(.name=="ノーマル") | .id' speech-test/speakers.json)
+          oni=$(jq -er '.[] | select(.name=="ずんだもん") | .styles[] | select(.name=="ノーマル") | .id' speech-test/speakers.json)
+          test "$boss" != "$oni"
+          echo 'VOICEVOX:玄野武宏 / VOICEVOX:ずんだもん' > speech-test/credits.txt
+          printf 'id\tspeaker\tstart\tend\tduration\tspeed\tpitch\n' > speech-test/measurements.tsv
+          synth() {
+            local id="$1" voice="$2" start="$3" end="$4" speed="$5" pitch="$6" text="$7"
+            curl -fsS --max-time 120 -X POST -G --data-urlencode "text=$text" --data-urlencode "speaker=$voice" http://127.0.0.1:50021/audio_query | jq --argjson speed "$speed" --argjson pitch "$pitch" '.speedScale=$speed | .pitchScale=$pitch | .prePhonemeLength=0.05 | .postPhonemeLength=0.08' > "speech-test/$id.json"
+            curl -fsS --max-time 180 -X POST -H 'Content-Type: application/json' --data-binary "@speech-test/$id.json" "http://127.0.0.1:50021/synthesis?speaker=$voice" > "speech-test/$id.wav"
+            local duration
+            duration=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "speech-test/$id.wav")
+            awk -v d="$duration" 'BEGIN {exit !(d>0)}'
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$voice" "$start" "$end" "$duration" "$speed" "$pitch" >> speech-test/measurements.tsv
+          }
+          synth 01 "$boss" 3 8 1.05 -0.04 'おい、また同じミスか！'
+          synth 02 "$oni" 8 12 1.15 0.02 'すみません！次こそ気をつけます！'
+          synth 03 "$boss" 12 16 1.03 -0.04 'もういい！お前はクビだ！'
+          synth 04 "$oni" 16 20 0.85 0.08 'ぎゃあああああ！'
+          synth 05 "$boss" 20 24 1.0 -0.03 'いや、そういう意味じゃ…'
+          synth 06 "$oni" 24 27 0.95 0.02 'あれ？生きてる。'
+          synth 07 "$boss" 27 30 0.92 -0.04 '人事に行け。'
+          cat speech-test/measurements.tsv
+          awk -F '\t' 'NR>1 && ($5 > $4-$3 || $5<=0) {bad=1} END {exit bad || NR!=8}' speech-test/measurements.tsv
+          ffmpeg -v error -i speech-test/01.wav -i speech-test/02.wav -i speech-test/03.wav -i speech-test/04.wav -i speech-test/05.wav -i speech-test/06.wav -i speech-test/07.wav -filter_complex '[0:a]adelay=3100:all=1[a0];[1:a]adelay=8000:all=1[a1];[2:a]adelay=12000:all=1[a2];[3:a]adelay=16000:all=1[a3];[4:a]adelay=20000:all=1[a4];[5:a]adelay=24000:all=1[a5];[6:a]adelay=27000:all=1[a6];[a0][a1][a2][a3][a4][a5][a6]amix=inputs=7:normalize=0,apad,atrim=duration=30[out]' -map '[out]' -c:a pcm_s16le speech-test/dialogue.wav
+          ffprobe -v error -show_entries format=duration:stream=codec_name,sample_rate -of json speech-test/dialogue.wav > speech-test/probe.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: voicevox-speech-test
+          path: speech-test/
+          retention-days: 3
+          if-no-files-found: error
