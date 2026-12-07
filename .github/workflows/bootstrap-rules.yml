@@ -1,0 +1,37 @@
+name: Import development rules v18
+on:
+  push:
+    branches: [develop]
+    paths: ['.github/workflows/bootstrap-rules.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: bootstrap-rules
+  cancel-in-progress: false
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+      - name: Import official rule set
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e .rules
+          git clone --depth 1 https://github.com/yuki746289/product_agent_rules.git "$RUNNER_TEMP/agent-rules"
+          expected=f98cfc36b164b9896b96702e458e3dc2440b6be2
+          test "$(git -C "$RUNNER_TEMP/agent-rules" rev-parse HEAD)" = "$expected"
+          printf 'y\ny\ny\ny\ny\n' | bash "$RUNNER_TEMP/agent-rules/pull_rules.sh"
+          diff -qr "$RUNNER_TEMP/agent-rules/.rules_v18" .rules
+          test -f .rules/dev/rules_dev.md
+          printf '%s\n' "$expected" > .rules-source-commit
+          git add -- .rules .rules-source-commit
+          git diff --cached --stat
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Import verified development rules v18'
+          git push origin HEAD:develop
